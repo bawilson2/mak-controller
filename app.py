@@ -510,7 +510,10 @@ HTML_TEMPLATE = """
 
         <!-- 4. Telemetry Graph -->
         <div class="card">
-            <div class="label">Telemetry Graph</div>
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+                <div class="label" style="margin-bottom: 0;">Telemetry Graph</div>
+                <button onclick="resetGraph()" class="cancel-btn" style="flex: 0 0 auto; padding: 4px 8px; font-size: 0.8rem;">Reset Graph</button>
+            </div>
             <div class="chart-container">
                 <canvas id="cookChart"></canvas>
             </div>
@@ -1247,6 +1250,16 @@ HTML_TEMPLATE = """
             }
         }
 
+        async function resetGraph() {
+            if (!confirm("Are you sure you want to clear the current graph data?")) return;
+            try {
+                await fetch('/api/history/clear', { method: 'POST' });
+                fetchHistory();
+            } catch (e) {
+                console.error("Error resetting graph:", e);
+            }
+        }
+
         document.body.addEventListener('click', () => {
             if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
         }, { once: true });
@@ -1642,6 +1655,19 @@ def get_history():
         "probe2": [r[4] for r in rows],
         "probe3": [r[5] for r in rows]
     })
+
+@app.route('/api/history/clear', methods=['POST'])
+def clear_history():
+    session_id = get_active_session_id()
+    with get_db_connection() as conn:
+        if session_id:
+            # Clears the graph for the currently active cook session
+            conn.execute("DELETE FROM telemetry WHERE session_id = ?", (session_id,))
+        else:
+            # Clears the volatile background graph
+            conn.execute("DELETE FROM telemetry WHERE session_id IS NULL")
+        conn.commit()
+    return jsonify({"success": True})    
 
 @app.route('/api/flag_events', methods=['GET'])
 def get_flag_events():
