@@ -7,7 +7,9 @@ import datetime
 import sqlite3
 import logging
 import urllib.request
+import threading
 from flask import Flask, request, Response, jsonify, render_template_string
+from mqtt_ha import init_mqtt, publish_grill_telemetry, publish_grill_offline
 
 # --- Logging Configuration ---
 
@@ -25,6 +27,7 @@ DB_PATH = os.environ.get("DB_PATH", "cooks.db")
 
 last_seen_epoch = 0.0
 prev_flags = None
+state_lock = threading.Lock()
 
 # Flameout Watchdog State
 flameout_start_epoch = None
@@ -202,7 +205,23 @@ def init_db():
         conn.commit()
     logger.info("Database initialized at %s (WAL enabled). NTFY Topic: '%s'", DB_PATH, app_settings["ntfy_topic"])
 
+def _grill_offline_watchdog():
+    was_online = False
+    while True:
+        time.sleep(5)
+        now = time.time()
+        with state_lock:
+            seen = last_seen_epoch
+        is_online = (seen > 0) and ((now - seen) < 15.0)
+        if was_online and not is_online:
+            publish_grill_offline()
+        was_online = is_online
+
+
 init_db()
+if init_mqtt():
+    watchdog_thread = threading.Thread(target=_grill_offline_watchdog, daemon=True)
+    watchdog_thread.start()
 
 # --- Helper Utilities ---
 
@@ -1289,7 +1308,8 @@ def grill_service():
     global at_set_alerted, last_alerted_setpoint, current_active_setpoint, highest_achieved_temp, fire_alerted
     now = time.time()
     now_dt = datetime.datetime.now()
-    last_seen_epoch = now
+    with state_lock:
+        last_seen_epoch = now
 
     form = request.form
     grill_state["grill_id"] = form.get("GrillId", "Unknown")
@@ -1304,6 +1324,11 @@ def grill_service():
     time_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
     session_id = get_active_session_id()
     pit_temp = parse_val(grill_state["temp"])
+    p1_val = parse_val(grill_state["probe1"])
+    p2_val = parse_val(grill_state["probe2"])
+    p3_val = parse_val(grill_state["probe3"])
+    publish_grill_telemetry(pit_temp, p1_val, p2_val, p3_val)
+
     setpoint = parse_val(grill_command["setPoint"])
 
     # 1. Telemetry Persistence
@@ -1316,9 +1341,9 @@ def grill_service():
             time_str,
             pit_temp,
             setpoint,
-            parse_val(grill_state["probe1"]),
-            parse_val(grill_state["probe2"]),
-            parse_val(grill_state["probe3"]),
+            p1_val,
+            p2_val,
+            p3_val,
             grill_state["power"],
             grill_state["flags"]
         ))
@@ -1426,7 +1451,9 @@ def grill_service():
 @app.route('/api/status', methods=['GET'])
 def get_status():
     now = time.time()
-    is_online = (now - last_seen_epoch) < 15.0 if last_seen_epoch > 0 else False
+    with state_lock:
+        seen = last_seen_epoch
+    is_online = (now - seen) < 15.0 if seen > 0 else False
     reported_pwr = grill_state["power"].upper()
     is_cooldown = is_online and (
         "COOL" in reported_pwr or reported_pwr == "CD" or (grill_command["power"] == 0 and reported_pwr != "OFF")
