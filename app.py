@@ -27,6 +27,8 @@ DB_PATH = os.environ.get("DB_PATH", "cooks.db")
 
 last_seen_epoch = 0.0
 prev_flags = None
+prev_reported_pwr = None
+ignition_override_set = False
 state_lock = threading.Lock()
 
 # Flameout Watchdog State
@@ -1304,7 +1306,8 @@ def dashboard():
 
 @app.route('/GrillService/Service', methods=['POST'])
 def grill_service():
-    global last_seen_epoch, prev_flags, flameout_start_epoch, flameout_triggered
+    global last_seen_epoch, prev_flags, prev_reported_pwr, ignition_override_set
+    global flameout_start_epoch, flameout_triggered
     global at_set_alerted, last_alerted_setpoint, current_active_setpoint, highest_achieved_temp, fire_alerted
     now = time.time()
     now_dt = datetime.datetime.now()
@@ -1328,6 +1331,38 @@ def grill_service():
     p2_val = parse_val(grill_state["probe2"])
     p3_val = parse_val(grill_state["probe3"])
     publish_grill_telemetry(pit_temp, p1_val, p2_val, p3_val)
+
+    reported_pwr = grill_state["power"].upper()
+    is_off_or_cooling = (reported_pwr == "OFF" or "COOL" in reported_pwr or reported_pwr == "CD")
+
+    # Reset setpoint to SMOKE when OFF or cooling down
+    if is_off_or_cooling:
+        if grill_command["setPoint"] != smoke_preset_temp:
+            logger.info("Grill is %s; resetting commanded setPoint to SMOKE (%d°F).", reported_pwr, smoke_preset_temp)
+            grill_command["setPoint"] = smoke_preset_temp
+        ignition_override_set = False
+    elif reported_pwr == "START":
+        if prev_reported_pwr != "START" and not ignition_override_set and not automation_state["active"]:
+            grill_command["setPoint"] = smoke_preset_temp
+    elif (reported_pwr == "ON"
+            and prev_reported_pwr is None
+            and not ignition_override_set
+            and not automation_state["active"]
+            and grill_command["setPoint"] == smoke_preset_temp
+            and pit_temp is not None
+            and pit_temp > (smoke_preset_temp + 25) ):
+        # If controller started/restarted mid-cook while grill is already ON and hot,
+        # avoid sending the default SMOKE setpoint down to a running cook.
+        rounded_temp = int(round(pit_temp / 5.0) * 5)
+        clamped_temp = max(min_user_temp, min(max_user_temp, rounded_temp))
+        logger.info(
+            "Controller started while grill is already ON at %.1f°F; adopting %d°F instead of SMOKE (%d°F).",
+            pit_temp, clamped_temp, smoke_preset_temp
+        )
+        grill_command["setPoint"] = clamped_temp
+
+    prev_reported_pwr = reported_pwr
+
 
     setpoint = parse_val(grill_command["setPoint"])
 
@@ -1571,12 +1606,14 @@ def delete_recipe_endpoint(rec_id):
 
 @app.route('/api/automation/start', methods=['POST'])
 def start_auto():
+    global ignition_override_set
     data = request.get_json() or {}
     name = data.get("name", "Custom Recipe")
     stages = data.get("stages", [])
     if not stages:
         return jsonify({"success": False, "error": "No stages defined"}), 400
 
+    ignition_override_set = True
     automation_state["active"] = True
     automation_state["name"] = name
     automation_state["stage_idx"] = 0
@@ -1753,6 +1790,7 @@ def export_csv():
 
 @app.route('/api/setpoint', methods=['POST'])
 def set_setpoint():
+    global ignition_override_set
     temp = request.args.get('temp', type=int)
     
     temp_error = verify_temp(temp)
@@ -1760,10 +1798,13 @@ def set_setpoint():
         return temp_error
 
     grill_command["setPoint"] = temp
+    if grill_state["power"].upper() in ("START", "OFF") or grill_command["power"] == 1:
+        ignition_override_set = True
     return jsonify({"success": True, "setPoint": temp})
 
 @app.route('/api/power', methods=['POST'])
 def set_power():
+    global ignition_override_set
     state = request.args.get('state', type=int)
     now = time.time()
     is_online = (now - last_seen_epoch) < 15.0 if last_seen_epoch > 0 else False
@@ -1777,6 +1818,9 @@ def set_power():
 
     if state in (0, 1):
         grill_command["power"] = state
+        if state == 1 and reported_pwr == "OFF":
+            grill_command["setPoint"] = smoke_preset_temp
+            ignition_override_set = False
         return jsonify({"success": True, "power": state})
     return jsonify({"success": False, "error": "Invalid state"}), 400
 
